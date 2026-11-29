@@ -43,8 +43,8 @@ void send_body(const char *body, int len);     /* $BODY*CS\n */
 void send_raw(const char *buf, size_t len);    /* a ready-made line, no printf */
 
 /* The station's keys (kbd.h), as the banner and the '?' key print them. */
-#define KEYS_HELP "  keys     : arrows = stick, a = A (brake), b/p = B (restart), s = SEL," \
-                  " 1-5 = knob, ? = this list\n"
+#define KEYS_HELP "  keys     : W/S = paddle and menu, UP/DOWN = player 2, A/D = bot level, SPACE = A (start, serve)," \
+                  " b/p = B (pause, menu), 1-5 = ball speed, +/- = right paddle, ? = this list\n"
 void print_keys(void);                         /* shell.c: say(KEYS_HELP)     */
 
 void task_shell(void *arg);                    /* shell.c */

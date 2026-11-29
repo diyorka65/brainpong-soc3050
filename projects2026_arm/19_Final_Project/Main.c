@@ -18,7 +18,7 @@
  * Shared data and who protects it:
  *   controls   input -> app        2-line critical section, sticky edges
  *   sound      app -> input        a one-slot mailbox; input owns TIM3
- *   app state  app, display, telem app_lock (a mutex: draw takes ~ms)
+ *   app state  app, display, telem app_lock, held only to COPY it (BrainPong)
  *   I2C1       display, shell      bus_lock
  *   the UART   everyone            print_lock, whole lines (say(), send_raw())
  *   keys       shell -> input      kbd_lock: the station's $KEY frames (kbd.h)
@@ -69,6 +69,7 @@
 #define INPUT_MS        10u
 #define TEL_MS          100u
 #define DISPLAY_MS      50u
+#define DISPLAY_GAP_MS  10u         /* BRAINPONG: rest at least this after a late frame */
 #define HEALTH_MS       250u        /* 4 refreshes per 1000 ms IWDG timeout   */
 #define FORCE_AFTER_MS  1500u       /* hardware should have reset by now      */
 
@@ -80,9 +81,9 @@ enum { PRIO_SHELL = 1, PRIO_HEALTH = 1, PRIO_DISPLAY = 2, PRIO_TEL = 3,
  * frames read from the disassembly (README, "Memory budget").  A task that
  * prints needs ~650 bytes for printf alone.  Check with `stats`. */
 #define W_INPUT   160u
-#define W_APP     256u      /* your app_step() runs here: room to grow      */
+#define W_APP     160u      /* BRAINPONG: stats measured 36/256 -> 22 % now */
 #define W_TEL     288u
-#define W_DISP    224u
+#define W_DISP    256u      /* BRAINPONG: stats measured 174/224 = 78 %     */
 #define W_HEALTH  256u
 #define W_SHELL   320u
 STACK(stk_input, W_INPUT);  STACK(stk_app, W_APP);        STACK(stk_tel, W_TEL);
@@ -165,6 +166,30 @@ static void fault_point(uint32_t t)
 /* ============================================================================
  *  input - 100 Hz.  The only task that touches the buttons, the ADC and TIM3.
  * ============================================================================ */
+/* BRAINPONG [AR]: extra buttons in Wokwi, UP on PB6 (keyboard W, and a
+ * second one in parallel on the up arrow) and DOWN on PB7 (S, down arrow),
+ * wired like A and B: pull-up, pressed = 0 V.  Two buttons per pin because
+ * Wokwi matches letters by layout (W is not W on a Russian keyboard), the
+ * arrows work on any layout.
+ * Held, they push the stick fully up or down - so the paddle can be played
+ * from the keyboard inside Wokwi, next to the OLED.  The joystick still
+ * works; a pressed button wins over it. */
+#define UP_PIN    6u        /* PB6 */
+#define DOWN_PIN  7u        /* PB7 */
+
+static void updown_init(void)
+{
+    pin_mode(GPIOB, UP_PIN, MODE_INPUT);   pin_pull(GPIOB, UP_PIN, PULL_UP);
+    pin_mode(GPIOB, DOWN_PIN, MODE_INPUT); pin_pull(GPIOB, DOWN_PIN, PULL_UP);
+}
+
+static void updown_read(pad_t *p)
+{
+    int up = !pin_read(GPIOB, UP_PIN), down = !pin_read(GPIOB, DOWN_PIN);
+    if (up && !down)      { p->y = 100; }
+    else if (down && !up) { p->y = -100; }
+}
+
 static void task_input(void *arg)
 {
     (void)arg;
@@ -176,6 +201,7 @@ static void task_input(void *arg)
 
         pad_t p;
         pad_read(&p);
+        updown_read(&p);                         /* BRAINPONG: Wokwi W / S      */
         os_mutex_lock(&kbd_lock);                /* the station's keys, folded  */
         kbd_apply(&kbd, &p, os_ticks());         /* into the same pad (kbd.h)   */
         os_mutex_unlock(&kbd_lock);
@@ -240,10 +266,15 @@ static void task_display(void *arg)
         prof_begin(&prof[T_DISPLAY], last, os_ticks());
         fault_point(T_DISPLAY);
 
+        /* BRAINPONG [DK]: copy under the lock, draw without it.  Drawing in
+         * Wokwi took tens of ms, and app_step waited for the lock (stats: app
+         * resp max 65 ms, 736 late runs).  The copy is 84 bytes. */
+        static app_state_t view;                 /* static: off the task stack  */
         os_mutex_lock(&app_lock);
-        oled_clear();
-        app_draw();
+        view = *app_state();
         os_mutex_unlock(&app_lock);
+        oled_clear();
+        app_draw_from(&view);
 
         if (oled_ok) {
             os_mutex_lock(&bus_lock);
@@ -268,6 +299,17 @@ static void task_display(void *arg)
 
         prof_end(&prof[T_DISPLAY]);
         health_beat(&health, T_DISPLAY);
+
+        /* BRAINPONG [DK]: never run back to back.  I2C here is polled, and in
+         * Wokwi a frame took ~150 ms - longer than DISPLAY_MS - so
+         * os_delay_until() never slept and the priority-1 tasks below (shell:
+         * stats and the brain's $P2; health: the watchdog) got no CPU ($SYS
+         * idle 0, feeds 0).  A late frame now rests DISPLAY_GAP_MS anyway.
+         * On a real board a frame is 24.5 ms at 400 kHz and this never fires. */
+        uint32_t now = os_ticks();
+        if ((int32_t)(last + DISPLAY_MS - now) < (int32_t)DISPLAY_GAP_MS) {
+            last = now + DISPLAY_GAP_MS - DISPLAY_MS;
+        }
     }
 }
 
@@ -294,9 +336,11 @@ static void task_tel(void *arg)
         prof_begin(&prof[T_TEL], last, os_ticks());
         fault_point(T_TEL);
 
+        static app_state_t tview;                /* BRAINPONG: same, for telem  */
         os_mutex_lock(&app_lock);
-        int len = app_telemetry(body, sizeof body);
+        tview = *app_state();
         os_mutex_unlock(&app_lock);
+        int len = app_telemetry_from(&tview, body, sizeof body);
         if (len >= (int)sizeof body) { len = (int)sizeof body - 1; }   /* truncated */
         if (!tel_quiet) { send_body(body, len); }           /* `quiet` stops it */
 
@@ -372,12 +416,15 @@ int main(void)
            (unsigned long)boot_flags);
 
     int a = pad_init();
+    updown_init();                             /* BRAINPONG: after pad_init (GPIOB gate open) */
     printf("  pad      : %s\n", a == 0 ? "buttons + ADC ready" : "buttons only - ADC failed");
+    printf("  updown   : UP PB6 / DOWN PB7 ready (Wokwi keys W S and arrows)\n");
     pin_mode(GPIOA, LED_PIN, MODE_OUTPUT);     /* pad_init() opened GPIOA's gate */
 
     i2c_init();
     int o = oled_init();
     oled_ok = (uint8_t)(o == 0);
+    oled_skip_unchanged(1);                    /* BRAINPONG: send only changed pages */
     printf("  oled     : %s\n", o == 0 ? "SSD1306 at 0x3C" : o == I2C_NACK ? "no ACK at 0x3C"
                                      : "bus timeout");
 

@@ -59,6 +59,34 @@ OLED_ON, OLED_OFF = "#9fe8ff", "#05080b"
 HOLDABLE = {"UP", "DOWN", "LEFT", "RIGHT", "a", "b", "p", "s"}
 KEY_CHARS = set("abps12345-+=?")
 ARROWS = {"Up": "UP", "Down": "DOWN", "Left": "LEFT", "Right": "RIGHT"}
+
+# Physical keys for a view's `keymap` (BRAINPONG), whatever the keyboard
+# layout: Windows sends the virtual-key code in e.keycode, and the Russian
+# layout's keysyms are listed for X11 / macOS.
+_PHYS = {
+    "w": ({87}, {"w", "cyrillic_tse"}),
+    "a": ({65}, {"a", "cyrillic_ef"}),
+    "s": ({83}, {"s", "cyrillic_yeru"}),
+    "d": ({68}, {"d", "cyrillic_ve"}),
+    "p": ({80}, {"p", "cyrillic_ze"}),
+    "b": ({66}, {"b", "cyrillic_i"}),
+    "space": ({32}, {"space"}),
+    "up": ({38}, {"up"}),
+    "down": ({40}, {"down"}),
+}
+
+
+def view_key(keymap, e):
+    """The station key a view's keymap gives this key event, or None."""
+    if not keymap:
+        return None
+    sym = (getattr(e, "keysym", "") or "").lower()
+    code = getattr(e, "keycode", None)
+    for phys, key in keymap.items():
+        codes, syms = _PHYS.get(phys, (set(), {phys}))
+        if sym in syms or (sys.platform == "win32" and code in codes):
+            return key
+    return None
 REPEAT_MS = 200
 SMALL_SCALE = 3          # OLED pixels per board pixel when the view comes first
 
@@ -387,8 +415,12 @@ class Station:
         self.root.after(33, self._redraw)
 
     # ---- the keyboard ----------------------------------------------------
-    @staticmethod
-    def _key_name(e):
+    def _key_name(self, e):
+        # A view may add its own keys (BRAINPONG: WASD + space), by physical
+        # key, so a Russian or any other layout works too - see view_key().
+        k = view_key(getattr(self.view, "keymap", None), e)
+        if k is not None:
+            return k
         if e.keysym in ARROWS:
             return ARROWS[e.keysym]
         ch = (e.char or "").lower()

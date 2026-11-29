@@ -19,6 +19,8 @@
  *
  *   $KEY,<key>,<1|0>*CS   a key went down or up -> kbd_frame() (kbd.h)
  *   $MIRROR,<1|0>*CS      "keep sending the OLED" -> mirror_frame() (mirror.h)
+ *   $P2,<1|0|-1>*CS       BRAINPONG: the station's brain moves the right
+ *                         paddle up / holds it / moves it down -> app_remote()
  *
  * The station sends a $KEY for every key press and release and a $MIRROR
  * every second: one word of reply to each would bury the console.  The only
@@ -41,6 +43,8 @@
 #include "kbd.h"
 #include "mirror.h"
 #include "sys.h"
+#include "proto.h"
+#include "app.h"            /* BRAINPONG: app_remote()                    */
 
 static uint32_t prev_ticks[OS_MAX_TASKS], prev_now;
 
@@ -80,6 +84,8 @@ static void cmd_stats(void)
     prev_now = now;
 }
 
+static uint32_t p2_bad;     /* BRAINPONG: rejected $P2 frames, see p2_frame() */
+
 static void cmd_health(void)
 {
     say("heartbeats:");
@@ -91,6 +97,9 @@ static void cmd_health(void)
         (unsigned long)health.missing);
     say("last reset: %s (CSR2 0x%08lX)\n", wdog_reset_cause(boot_flags),
         (unsigned long)boot_flags);
+    say("brainpong: P2 %s, %lu failsafes, %lu bad $P2 frames\n",
+        app_state()->p2_mode ? "REMOTE" : "LOCAL", (unsigned long)app_state()->failsafes,
+        (unsigned long)p2_bad);
 }
 
 static void cmd_scan(void)
@@ -127,19 +136,40 @@ static int inject(volatile uint32_t *mask, const char *name, const char *what)
 
 void print_keys(void) { say("%s", KEYS_HELP); }
 
+/* BRAINPONG [YI]: $P2,<1|0|-1>*CS from the station's brain.  Always ours
+ * (returns 1) once it starts with "$P2,", so a broken one is dropped in
+ * silence instead of reaching the command parser; only a frame whose
+ * checksum and value are both right reaches app_remote().  p2_bad counts
+ * the rest - the "bad input" fault, visible in `health`. */
+static int p2_frame(const char *line)
+{
+    if (strncmp(line, "$P2,", 4) != 0) { return 0; }
+    const char *body;
+    size_t len;
+    if (proto_check(line, &body, &len) == PROTO_OK) {          /* body = "P2,.." */
+        if      (len == 4 && body[3] == '1')                     { app_remote(+1); return 1; }
+        else if (len == 4 && body[3] == '0')                     { app_remote(0);  return 1; }
+        else if (len == 5 && body[3] == '-' && body[4] == '1')   { app_remote(-1); return 1; }
+    }
+    p2_bad++;
+    return 1;
+}
+
 /* A line from the station.  Returns 1 if it was one of its frames - handled,
  * and never answered - or 0 to let the command parser see it as before. */
 static int station_frame(const char *line)
 {
+    if (p2_frame(line)) { return 1; }
     if (kbd_is_key(line)) {
         os_mutex_lock(&kbd_lock);            /* input's kbd_apply() reads kbd */
         int cmd = kbd_frame(&kbd, line, os_ticks());
         os_mutex_unlock(&kbd_lock);          /* print, if at all, unlocked    */
         if (cmd == KBD_HELP) { print_keys(); }
-        /* KBD_SLOWER / KBD_FASTER ('-' and '+') mean nothing in this template
-         * and are dropped without a word - steer has no pace to change.  Give
-         * them a meaning in your project here (lesson 12: the game's speed).
-         * A $KEY with a bad checksum comes back KBD_NONE: also silence. */
+        /* BRAINPONG: '+' and '-' let a second human play the right paddle
+         * from the PC keyboard (one press = one 120 ms push). */
+        else if (cmd == KBD_FASTER) { app_remote(+1); }
+        else if (cmd == KBD_SLOWER) { app_remote(-1); }
+        /* A $KEY with a bad checksum comes back KBD_NONE: silence. */
         return 1;
     }
     os_mutex_lock(&mirror_lock);             /* display's mirror_next() too   */

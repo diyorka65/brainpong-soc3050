@@ -31,6 +31,23 @@ static uint8_t  fb[OLED_PAGES][1 + OLED_W];   /* [0] = 0x40, then 128 columns */
 static uint8_t  dirty;                         /* bit p = page p changed       */
 static uint32_t bytes_sent, flushes;
 
+/* Opt-in (oled_skip_unchanged): a page that was cleared and redrawn the same
+ * is "dirty" but shows nothing new.  With this on, oled_flush() compares a
+ * 16-bit hash of each dirty page with the hash of what the panel already
+ * holds and sends only pages that really changed.  18 bytes of RAM.  Off by
+ * default, so every lesson that does not call it behaves as before.
+ * (Added for the BrainPong project: in Wokwi a full frame took ~150 ms.) */
+static uint8_t  skip_same;                     /* 1 = compare before sending   */
+static uint8_t  shown_ok;                      /* bit p = shown[p] is valid    */
+static uint16_t shown[OLED_PAGES];             /* hash of what the panel shows */
+
+static uint16_t page_hash(const uint8_t *page)    /* FNV-1a over 128 columns */
+{
+    uint32_t h = 2166136261u;
+    for (int x = 1; x <= OLED_W; x++) { h = (h ^ page[x]) * 16777619u; }
+    return (uint16_t)(h ^ (h >> 16));
+}
+
 /* ------------------------------------------------------------- the wire -- */
 static int command(const uint8_t *cmds, uint32_t n)
 {
@@ -76,6 +93,14 @@ int oled_flush(void)
 {
     for (int p = 0; p < OLED_PAGES; p++) {
         if (!(dirty & (1u << p))) { continue; }
+        uint16_t h = 0;
+        if (skip_same) {
+            h = page_hash(fb[p]);
+            if ((shown_ok & (1u << p)) && shown[p] == h) {   /* panel has it */
+                dirty &= (uint8_t)~(1u << p);
+                continue;
+            }
+        }
         /* Column window 0..127, page window p..p, then 128 data bytes: the
          * panel's address pointer walks the window by itself. */
         const uint8_t win[6] = {0x21, 0, OLED_W - 1, 0x22, (uint8_t)p, (uint8_t)p};
@@ -84,12 +109,15 @@ int oled_flush(void)
         if (rc) { return rc; }               /* page stays dirty: next flush retries */
         dirty &= (uint8_t)~(1u << p);
         bytes_sent += 1u + OLED_W;
+        if (skip_same) { shown[p] = h; shown_ok |= (uint8_t)(1u << p); }
     }
     flushes++;
     return 0;
 }
 
-void oled_invalidate(void) { dirty = 0xFF; }
+void oled_invalidate(void) { dirty = 0xFF; shown_ok = 0; }
+
+void oled_skip_unchanged(int on) { skip_same = (uint8_t)(on != 0); shown_ok = 0; }
 
 int oled_contrast(uint8_t level)
 {

@@ -59,6 +59,8 @@ int  oled_printf(int x, int y, const char *fmt, ...)
 /* ---- to the panel ------------------------------------------------------ */
 int  oled_flush(void);              /* send dirty pages; 0 or an I2C error   */
 void oled_invalidate(void);         /* mark every page dirty: full repaint   */
+void oled_skip_unchanged(int on);   /* 1: flush skips pages the panel already
+                                       shows (16-bit hash per page); default 0 */
 int  oled_contrast(uint8_t level);  /* 0..255                                */
 int  oled_invert(int on);           /* hardware invert, no RAM change        */
 
