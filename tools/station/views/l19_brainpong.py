@@ -21,7 +21,7 @@ Run (Wokwi running, from the repository root):
 Environment:
     BRAINPONG_BRAIN = auto | ubrain | table   (default auto: ubrain if installed)
     BRAINPONG_SAVE  = file.ubrain             keep what it learned between runs
-Owner: [SM] Muhammadqodir Sotvoldiyev (view), [OS] Ozodbek Sobirov (agent).
+Owner: [OS] Ozodbek Sobirov (view and agent).
 """
 
 import os

@@ -6,11 +6,10 @@
 
 | ID | Name | Section | Owns |
 |---|---|---|---|
-| U2310143 | Komilov Diyor (lead) | 002 | game state machine and menu, ball physics and collisions, integration, report |
+| U2310143 | Komilov Diyor (lead) | 002 | game state machine and menu, ball physics and collisions, host tests (`test_app.c`), integration, report |
 | U2310042 | Atxamov Rashshodbek | 002 | controls (stick, A/B, knob, WASD keymap), sound and jingles, `app_draw()` / HUD / menu screen, OLED budget |
-| U2310299 | Yusufxojayev Ibrohim | 2 | P2 remote path: `$P2` in `shell.c`, `app_remote()`, failsafe, board bot and its 3 levels, fault demos |
-| U2310256 | Ozodbek Sobirov | 4 | the brain: `brainpong_agent.py` (ubrain + fallback), closed‑loop test, fakeboard; power-ups in `app.c` |
-| U2310259 | Muhammadqodir Sotvoldiyev | 4 | `app_telemetry()`, station view, host tests (`test_app.c`), measurements |
+| U2310299 | Yusufxojayev Ibrohim | 2 | P2 remote path: `$P2` in `shell.c`, `app_remote()`, failsafe, board bot and its 3 levels, `app_telemetry()`, measurements (`stats`), fault demos |
+| U2310256 | Ozodbek Sobirov | 4 | the brain: `brainpong_agent.py` (ubrain + fallback), station view `l19_brainpong.py`, closed‑loop test, fakeboard; power-ups in `app.c` |
 
 **One sentence:** a Pong game on the Nucleo board where the opponent is a brain on the PC that starts untrained and learns to play during the demo. If it goes silent, the board's own bot takes over within half a second.
 

@@ -25,11 +25,11 @@
  * Q8 fixed point everywhere: 1/256 px.  No floats, no malloc.
  *
  * Owners (every line has one; every member can explain all of it):
- *   [DK] Komilov Diyor          state machine, menu, ball physics, collisions
+ *   [DK] Komilov Diyor          state machine, menu, ball physics, collisions, host tests
  *   [AR] Atxamov Rashshodbek    controls, knob, sound + jingles, app_draw()
- *   [YI] Yusufxojayev Ibrohim   P2: app_remote(), failsafe, the bot and its levels
- *   [OS] Ozodbek Sobirov        power-ups (and the station's brain)
- *   [SM] Sotvoldiyev M.         app_telemetry(), host tests
+ *   [YI] Yusufxojayev Ibrohim   P2: app_remote(), failsafe, the bot and its levels,
+ *                               app_telemetry()
+ *   [OS] Ozodbek Sobirov        power-ups (and the station's brain and view)
  */
 #include <stdio.h>
 #include "oled.h"
@@ -555,7 +555,7 @@ void app_draw_from(const app_state_t *d)
     }
 }
 
-/* [SM] PONG,<ms>,<bx>,<by>,<vx Q8>,<vy Q8>,<p1y>,<p2y>,<s1>,<s2>,<rally>,<mode>,<phase>,<game>,<flags>
+/* [YI] PONG,<ms>,<bx>,<by>,<vx Q8>,<vy Q8>,<p1y>,<p2y>,<s1>,<s2>,<rally>,<mode>,<phase>,<game>,<flags>
  * px for positions (top-left), Q8 per 20 ms for velocity; flags: 1 = P1 wide,
  * 2 = P2 wide, 4 = slow ball.  <= 64 chars, the TELEM task's buffer is 80. */
 int app_telemetry_from(const app_state_t *d, char *body, size_t n)
