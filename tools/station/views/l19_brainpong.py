@@ -15,6 +15,10 @@ That stream is also the board's proof that the station is alive: no $P2 for
 Left:  the court at the board's pixels, the brain's learning curve, and its
        "picture map" - how often it is right in each of its 18 situations.
 Right: the template's health pane ($SYS), unchanged.
+Top:   the board's OLED mirror ($FB, ~14 fps: Wokwi's I2C is ~100 kHz).  With
+       "smooth court" ticked, during play the station draws the paddles and the
+       ball itself at 60 fps, predicted from the last $PONG (position + velocity,
+       wall and paddle bounces) - the board's own OLED is unchanged.
 
 Run (Wokwi running, from the repository root):
     uv run tools/station/station.py --view brainpong
@@ -41,8 +45,116 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import brainpong_agent as ba  # noqa: E402
 
 OLED_W, OLED_H = 128, 64
+OLED_ON, OLED_OFF = "#9fe8ff", "#05080b"   # as station.py draws the mirror
 PHASES = ("SERVE", "PLAY", "PAUSE", "GAME OVER", "MENU")
 GAMES = ("VS BRAIN", "VS BOT", "2 PLAYERS")
+
+
+class CourtPredictor:
+    """The court as it was DELAY seconds ago, at any instant: smooth by design.
+
+    $PONG frames come 10 times a second, and over Wokwi's serial link they come
+    unevenly.  Drawing the newest frame (or guessing ahead of it) makes the
+    paddles stop, jump and step back.  Instead, like a video player or an online
+    game, we play the frames back slightly behind real time: every frame carries
+    the board's own clock (<ms>), so the station keeps a short buffer and draws
+    the moment DELAY ago, between the two frames around it:
+      - paddles: a straight line between the two frames' positions;
+      - ball: the board's rules from the earlier frame (velocity in Q8 px per
+        20 ms step, SLOW halves it, bounces off the top and bottom rows), with
+        what the later frame shows blended in, so a paddle hit stays smooth.
+    Pure Python, no Tk: test_brainpong [6] checks it against the real app.c."""
+
+    STEP_S = 0.020                       # app task period
+    DELAY = 0.15                         # play back this far behind (frame gap + jitter)
+    MAX_AHEAD = 0.15                     # if frames stop, guess at most this far
+    Y_MIN, Y_MAX = ba.PONG_TOP, ba.PONG_BOTTOM + 1 - ba.BALL
+    KEY_V = 2.5 / 0.020                  # px/s, a paddle's top speed (P1_MAX_V)
+    SNAP_PX = 20.0                       # farther apart than this: a serve or a goal
+
+    def __init__(self):
+        self.frames = []                 # (board s, $PONG integers), oldest first
+        self.lat = []                    # arrival - board time, for the clock offset
+        self.v = None                    # the newest frame
+        self.arrived = 0.0               # when the newest frame arrived (our clock)
+        self.pb = None                   # the board time we are drawing now
+        self.last_now = None
+
+    def feed(self, v, t):
+        bs = v[0] / 1000.0
+        if self.frames and bs <= self.frames[-1][0]:
+            if bs < self.frames[-1][0] - 1.0:          # the board restarted
+                self.frames, self.lat, self.arrivals = [], [], []
+            else:
+                return                                  # a repeat: nothing new
+        self.frames.append((bs, v))
+        self.frames = self.frames[-12:]
+        self.lat.append(t - bs)
+        self.lat = self.lat[-20:]
+        self.v, self.arrived = v, t
+        self.arrivals = (getattr(self, "arrivals", []) + [(bs, t)])[-20:]
+        (b0, t0), (b1, t1) = self.arrivals[0], self.arrivals[-1]
+        if t1 - t0 > 0.5:                              # board seconds per our second
+            self.rate = min(1.5, max(0.3, (b1 - b0) / (t1 - t0)))
+
+    @staticmethod
+    def _reflect(x, lo, hi):
+        span = hi - lo
+        if span <= 0:
+            return lo
+        x -= lo
+        period = 2 * span
+        x %= period
+        return lo + (period - x if x > span else x)
+
+    def _ball(self, v, dt):
+        """Where frame v's ball is dt seconds later, by the board's rules."""
+        flags = v[13] if len(v) > 13 else 0
+        k = 0.5 if flags & ba.FL_SLOW else 1.0
+        steps = dt / self.STEP_S
+        x = v[1] + v[3] / 256.0 * k * steps
+        y = self._reflect(v[2] + v[4] / 256.0 * k * steps, self.Y_MIN, self.Y_MAX)
+        return x, y
+
+    def at(self, now, held=0):
+        """(ball x, ball y, p1 top, p2 top) in OLED pixels, as floats."""
+        if not self.frames:
+            return None
+        # An elastic clock, as a video player's: it runs at 1x, a little faster
+        # when it falls behind the newest frame, a little slower when it gets
+        # ahead.  Wokwi does not always run at 100 % speed (a busy PC slows
+        # it), and a fixed clock then ran out of frames, stopped, and jumped.
+        r = getattr(self, "rate", 1.0)                 # Wokwi's speed, measured
+        target = self.frames[-1][0] + (now - self.arrived) * r - self.DELAY
+        if self.pb is None or self.last_now is None or abs(target - self.pb) > 0.5:
+            self.pb = target
+        else:
+            dt = max(0.0, now - self.last_now)
+            err = target - (self.pb + dt * r)
+            self.pb += dt * r * (1.0 + max(-0.3, min(0.3, 1.0 * err / max(r, 0.3))))
+        self.last_now = now
+        rb = self.pb                                   # the board time to draw
+        fr = self.frames
+        if rb >= fr[-1][0]:                            # no newer frame yet: guess a little
+            bs, v = fr[-1]
+            x, y = self._ball(v, min(rb - bs, self.MAX_AHEAD))
+            return [min(max(x, -ba.BALL), 128.0), y, float(v[5]), float(v[6])]
+        if rb <= fr[0][0]:
+            v = fr[0][1]
+            return [float(v[1]), float(v[2]), float(v[5]), float(v[6])]
+        i = next(j for j in range(1, len(fr)) if fr[j][0] > rb)
+        (ba_, a), (bb, b) = fr[i - 1], fr[i]
+        f = (rb - ba_) / (bb - ba_)
+        p1 = a[5] + (b[5] - a[5]) * f
+        p2 = a[6] + (b[6] - a[6]) * f
+        if abs(b[1] - a[1]) > 64 or a[7] != b[7] or a[8] != b[8]:   # a goal / new serve
+            src = a if f < 0.5 else b
+            return [float(src[1]), float(src[2]), p1, p2]
+        x, y = self._ball(a, rb - ba_)
+        ex, ey = self._ball(a, bb - ba_)               # where the rules say at frame b
+        x += (b[1] - ex) * f                           # ...and what b shows: blend in
+        y += (b[2] - ey) * f
+        return [min(max(x, -ba.BALL), 128.0), min(max(y, self.Y_MIN), self.Y_MAX), p1, p2]
 
 
 class BrainPong(_final.Final):
@@ -67,6 +179,22 @@ class BrainPong(_final.Final):
         self.curve = Strip(["right %"], span=300, lo=0, hi=100)
         self.hits = self.misses = 0           # P2 returns / P2 misses, seen in the frames
         self.failsafes = 0                    # REMOTE -> LOCAL transitions seen
+        self.court = CourtPredictor()         # the 60 fps court (smooth mode)
+        self.smooth_active = False
+        self.smooth_items = None
+        self.fps_n, self.fps_t, self.fps = 0, time.perf_counter(), 0.0
+        self.disp = None                      # paddles as shown: they glide, never jump
+        self._last_tick = time.perf_counter()
+        root = getattr(station, "root", None)
+        if root is not None:                  # the real window (tests use a stub)
+            if sys.platform == "win32":       # Windows wakes timers every 15.6 ms by default:
+                try:                          # after(16) then really waits 31 ms (~30 fps)
+                    import ctypes
+                    ctypes.windll.winmm.timeBeginPeriod(1)
+                except Exception:             # noqa: BLE001
+                    pass
+            self._next_tick = time.perf_counter()
+            root.after(16, self._smooth_tick)
 
     # ---- frames ------------------------------------------------------------
     def frame(self, name, f, t):
@@ -74,6 +202,7 @@ class BrainPong(_final.Final):
             self._pong(f, t)
         elif name == "SYS":
             self._sys(f, t)
+            self._sys_new = True
 
     def _pong(self, f, t):
         v = [num(x) for x in f[:14]]
@@ -97,6 +226,7 @@ class BrainPong(_final.Final):
             if p[10] == 1 and v[10] == 0 and v[11] != ba.PH_MENU:
                 self.failsafes += 1
         self.pong, self.pong_t = v, t
+        self.court.feed(v, time.perf_counter())   # high-resolution clock (monotonic is 15.6 ms on Windows)
 
         if game == ba.GM_BRAIN:
             cmd = self.agent.step(v)                  # learn + decide, ~3 ms
@@ -113,19 +243,257 @@ class BrainPong(_final.Final):
         if game == ba.GM_BRAIN and self.agent.ticks and self.agent.ticks % 10 == 0:
             self.curve.add(t, **{"right %": 100 * self.agent.rate()})
 
+
+    # ---- the 60 fps court (station side) -----------------------------------
+    def _smooth_wanted(self):
+        st, v = self.station, self.pong
+        var = getattr(st, "smooth", None)
+        on = var.get() if var is not None else False
+        if not (on and v is not None and time.monotonic() - self.pong_t < 0.35):
+            return None
+        if v[11] == ba.PH_PLAY:
+            return "play"                       # paddles and ball drawn here
+        if v[11] in (ba.PH_SERVE, ba.PH_PAUSE, ba.PH_OVER):
+            return "paddles"                    # the board's text stays; paddles drawn here
+        return None                             # the menu: the plain mirror
+
+    def _clean_fb(self, fb):
+        """Smooth: the mirror without the board's paddles and ball (the station
+        draws those itself, see _smooth_tick)."""
+        if self.smooth_active:
+            fb = [bytearray(p) for p in fb]
+            top = ba.PONG_TOP                           # first row below the score line
+            def lit(x, y):
+                return fb[y >> 3][x] >> (y & 7) & 1
+            def clear(x, y):
+                fb[y >> 3][x] &= ~(1 << (y & 7)) & 0xFF
+            for y in range(top, 64):
+                for x in (2, 3, 124, 125):
+                    clear(x, y)
+            if self.smooth_active == "play":
+                # Remove the board's ball: any small lone blob in the court.
+                # The mirror updates page by page, so the ball is often half
+                # drawn (a 2x1 or 1x2 dash) - a 2x2 test missed those and left
+                # a ghost ball.  The net (column 63) and the power-up box
+                # (5x5, bigger) are kept.
+                lit_px = {(x, y) for y in range(top, 64) for x in range(128)
+                          if x != OLED_W // 2 - 1 and lit(x, y)}
+                seen = set()
+                for p0 in lit_px:
+                    if p0 in seen:
+                        continue
+                    blob, todo = [], [p0]
+                    seen.add(p0)
+                    while todo:
+                        x, y = todo.pop()
+                        blob.append((x, y))
+                        for dx in (-1, 0, 1):
+                            for dy in (-1, 0, 1):
+                                q = (x + dx, y + dy)
+                                if q in lit_px and q not in seen:
+                                    seen.add(q)
+                                    todo.append(q)
+                    xs, ys = [q[0] for q in blob], [q[1] for q in blob]
+                    if len(blob) <= 4 and max(xs) - min(xs) <= 1 and max(ys) - min(ys) <= 1:
+                        inside_item = any(lit(x, y) for x in range(max(0, min(xs) - 2), min(128, max(xs) + 3))
+                                          for y in (max(top, min(ys) - 2), min(63, max(ys) + 2))
+                                          if (x, y) not in blob) and len(blob) == 1
+                        if not inside_item:                 # the box's "." stays
+                            for x, y in blob:
+                                clear(x, y)
+        return fb
+
+    def oled_rows(self, fb):
+        """The mirror as Tk PhotoImage data (station._redraw, when not smooth)."""
+        fb = self._clean_fb(fb)
+        on, off = OLED_ON, OLED_OFF
+        out = []
+        for y in range(64):
+            page, bit = fb[y >> 3], 1 << (y & 7)
+            out.append("{" + " ".join(on if page[x] & bit else off for x in range(128)) + "}")
+        return " ".join(out)
+
+    def oled_render(self, fb):
+        """station._redraw asks this first.  Smooth: draw the mirror as runs of
+        lit pixels (canvas rectangles) and hide the big zoomed image.  Tk
+        redraws everything under one box that covers every change, and with
+        the ball in the middle and the paddles at the edges that box was the
+        whole 896 x 448 image, re-painted every frame (~40 fps on Windows).
+        Rectangles are cheap to repaint.  Returns False: draw the image as usual."""
+        st = self.station
+        cv = getattr(st, "oled_canvas", None)
+        if cv is None:
+            return False
+        if not self.smooth_active:
+            if getattr(self, "_runs_key", None) is not None:
+                cv.delete("mirror")
+                if getattr(self, "_hud_item", None) is not None:
+                    cv.itemconfigure(self._hud_item, state="hidden")
+                cv.itemconfigure(st.oled_item, state="normal")
+                self._runs_key = self._court_key = self._hud_data = None
+                st._oled_last = None                     # repaint the image now
+            return False
+        t0 = time.perf_counter()
+        clean = self._clean_fb(fb)
+        self._perf("mirror", t0)
+        key = (bytes(b"".join(bytes(p) for p in clean)), st.oled_scale, cv)
+        if key == getattr(self, "_runs_key", None):
+            return True
+        self._runs_key = key
+        cv.itemconfigure(st.oled_item, state="hidden")
+        s, o, top = st.oled_scale, 3, ba.PONG_TOP
+        # The score line changes on every hit (the rally counter): as canvas
+        # rectangles that meant ~500 deleted and re-made right at the paddle,
+        # a visible hitch.  So the top rows are a small picture (cheap to
+        # update), and only the court below is rectangles, re-made only when
+        # the court itself changes (a power-up box appears or goes).
+        hud = " ".join("{" + " ".join(OLED_ON if clean[y >> 3][x] & (1 << (y & 7)) else OLED_OFF
+                                      for x in range(128)) + "}" for y in range(top))
+        if hud != getattr(self, "_hud_data", None) or getattr(self, "_hud_cv", None) is not cv:
+            import tkinter as tk
+            if getattr(self, "_hud_cv", None) is not cv:
+                self._hud_img = tk.PhotoImage(master=cv, width=128, height=top)
+                self._hud_cv = cv
+                self._hud_item = None
+            self._hud_data = hud
+            self._hud_img.put(hud, to=(0, 0))
+            self._hud_big = self._hud_img.zoom(s)
+            if self._hud_item is None:
+                self._hud_item = cv.create_image(o, o, image=self._hud_big, anchor="nw", tags="hud")
+            else:
+                cv.itemconfigure(self._hud_item, image=self._hud_big, state="normal")
+        court_key = (bytes(b"".join(bytes(clean[y >> 3][x] >> (y & 7) & 1 for x in range(128))
+                                    for y in range(top, 64))), s)
+        if court_key != getattr(self, "_court_key", None):
+            self._court_key = court_key
+            cv.delete("mirror")
+            for y in range(top, 64):
+                page, bit = clean[y >> 3], 1 << (y & 7)
+                x = 0
+                while x < 128:
+                    if page[x] & bit:
+                        x0 = x
+                        while x < 128 and page[x] & bit:
+                            x += 1
+                        cv.create_rectangle(o + x0 * s, o + y * s, o + x * s, o + (y + 1) * s,
+                                            fill=OLED_ON, outline="", tags="mirror")
+                    else:
+                        x += 1
+        if self.smooth_items is not None and self.smooth_items[0] == cv:
+            for it in self.smooth_items[1]:
+                cv.tag_raise(it)
+        return True
+
+    def _smooth_tick(self):
+        st = self.station
+        if getattr(st, "view", self) is not self:
+            return                                       # another view took over
+        now = time.perf_counter()
+        dt, self._last_tick = min(now - self._last_tick, 0.1), now
+        try:
+            want = self._smooth_wanted()
+            if want != self.smooth_active:
+                self.smooth_active = want
+                st.oled.dirty = True                     # re-render the mirror
+            cv, scale = st.oled_canvas, st.oled_scale
+            if self.smooth_items is None or self.smooth_items[0] != cv:
+                items = [cv.create_rectangle(0, 0, 0, 0, fill=OLED_ON, outline="", state="hidden")
+                         for _ in range(3)]
+                for it in items:                         # above the mirror image, once
+                    cv.tag_raise(it)
+                self.smooth_items = (cv, items)
+            cv, items = self.smooth_items
+            if want:
+                held = getattr(st, "held", {})
+                d = (-1 if "UP" in held else 0) + (1 if "DOWN" in held else 0)
+                x, y, p1, p2 = self.court.at(now, held=d)
+                v = self.pong
+                o = 3                                    # the image sits at (3, 3)
+                def R(item, px, py, pw, ph):
+                    cv.coords(item, o + px * scale, o + py * scale,
+                              o + (px + pw) * scale, o + (py + ph) * scale)
+                    if cv.itemcget(item, "state") != "normal":
+                        cv.itemconfigure(item, state="normal")
+                R(items[0], 2, p1, 2, ba.p1_height(v))
+                R(items[1], 124, p2, 2, ba.p2_height(v))
+                if want == "play":
+                    R(items[2], x, y, ba.BALL, ba.BALL)
+                else:
+                    cv.itemconfigure(items[2], state="hidden")
+                self.fps_n += 1
+            else:
+                for it in items:
+                    if cv.itemcget(it, "state") != "hidden":
+                        cv.itemconfigure(it, state="hidden")
+            gap = self.__dict__.setdefault("_gap", [0.0])
+            gap[0] = max(gap[0], dt)
+            if now - self.fps_t >= 1.0:
+                self.fps, self.fps_n, self.fps_t = self.fps_n / (now - self.fps_t), 0, now
+            if want and now - getattr(self, "_perf_t", 0.0) >= 5.0:
+                self._perf_t = now
+                p = self.__dict__.get("_perf_d", {})
+                print("brainpong timing: court %.0f fps, longest gap %.0f ms; " % (self.fps, gap[0] * 1000)
+                      + "; ".join(f"{k} {tot / n:.1f} ms avg {mx:.0f} max x{n}" for k, (n, tot, mx) in sorted(p.items())),
+                      flush=True)
+                self._perf_d, gap[0] = {}, 0.0
+        except Exception as e:                           # noqa: BLE001 - never kill the window
+            print(f"brainpong: smooth court error: {e}")
+        self._next_tick += 1 / 60
+        if self._next_tick < now:
+            self._next_tick = now + 1 / 60
+        st.root.after(max(1, round((self._next_tick - time.perf_counter()) * 1000)), self._smooth_tick)
+
     # ---- drawing -----------------------------------------------------------
     def draw(self):
+        # The panel is slow to draw (hundreds of canvas items) and every
+        # millisecond spent here is taken from the 60 fps court above it.  So:
+        # the game half (score, curve, map) at most 4 times a second, the
+        # health half only when a $SYS arrives (1 Hz) or a second has passed.
+        now = time.monotonic()
         c, w, h = self.c, self.w, self.h
-        c.delete("all")
-        c.configure(bg=BG)
+        key = (w, h)
+        full = key != getattr(self, "_drawn_key", None)
+        if full:
+            self._drawn_key = key
+            c.delete("all")
+            c.configure(bg=BG)
         if w >= 900:
             lw = int(w * 0.62)
-            self._draw_game(10, 10, lw - 20, h - 20)
-            self._draw_sys(lw, 10, w - lw - 10, h - 20)
+            game, sys_ = (10, 10, lw - 20, h - 20), (lw, 10, w - lw - 10, h - 20)
         else:
             top = int(h * 0.62)
-            self._draw_game(10, 10, w - 20, top - 20)
-            self._draw_sys(10, top, w - 20, h - top - 10)
+            game, sys_ = (10, 10, w - 20, top - 20), (10, top, w - 20, h - top - 10)
+        # While the court is smooth, the game half only once a second, and never
+        # in the same call as the health half: each costs tens of ms on Windows.
+        every = 1.0 if self.smooth_active else 0.25
+        did_sys = False
+        if full or getattr(self, "_sys_new", False) or now - getattr(self, "_sys_t", 0.0) >= 1.0:
+            self._sys_t, self._sys_new = now, False
+            t0 = time.perf_counter()
+            self._tagged("sys", lambda: self._draw_sys(*sys_))
+            self._perf("sys", t0)
+            did_sys = True
+        if full or (not did_sys and now - getattr(self, "_game_t", 0.0) >= every):
+            self._game_t = now
+            t0 = time.perf_counter()
+            self._tagged("game", lambda: self._draw_game(*game))
+            self._perf("game", t0)
+
+    def _perf(self, what, t0):
+        """Timing, printed to the terminal every 5 s: where the frames go."""
+        ms = (time.perf_counter() - t0) * 1000
+        p = self.__dict__.setdefault("_perf_d", {})
+        n, tot, mx = p.get(what, (0, 0.0, 0.0))
+        p[what] = (n + 1, tot + ms, max(mx, ms))
+
+    def _tagged(self, tag, draw):
+        """Redraw one half: delete its items, draw, tag what was drawn."""
+        c = self.c
+        c.delete(tag)
+        before = set(c.find_all() or ())
+        draw()
+        for item in set(c.find_all() or ()) - before:
+            c.addtag_withtag(tag, item)
 
     def _draw_game(self, x0, y0, w, h):
         c, v = self.c, self.pong
@@ -150,7 +518,8 @@ class BrainPong(_final.Final):
         c.create_text(x0 + w, y0 + 28, anchor="ne", fill=DIM, font=FONT,
                       text=f"{GAMES[game] if 0 <= game < 3 else game}   "
                            f"{PHASES[phase] if 0 <= phase < 5 else phase}   rally {rally}   "
-                           f"{ms / 1000:6.1f} s   failsafes {self.failsafes}" + (f"   {fx}" if fx else ""))
+                           f"{ms / 1000:6.1f} s   failsafes {self.failsafes}" + (f"   {fx}" if fx else "")
+                           + (f"   court {self.fps:.0f} fps" if self.smooth_active else ""))
         if time.monotonic() - self.pong_t > 1.0:
             c.create_text(x0 + w, y0 + 44, anchor="ne", fill=BAD, font=FONT,
                           text=f"no $PONG for {self._age(self.pong_t)} - the brain is blind")

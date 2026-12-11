@@ -266,7 +266,9 @@ class Station:
         opts.pack(side="top", fill="x", padx=6)
         self.show_tel = tk.BooleanVar(value=False)
         self.mirror_on = tk.BooleanVar(value=True)
-        for text, var in (("show telemetry lines", self.show_tel), ("mirror the OLED", self.mirror_on)):
+        self.smooth = tk.BooleanVar(value=True)    # BRAINPONG: 60 fps court drawn here
+        for text, var in (("show telemetry lines", self.show_tel), ("mirror the OLED", self.mirror_on),
+                          ("smooth court 60 fps", self.smooth)):
             tk.Checkbutton(opts, text=text, variable=var, bg=BG, fg=FG, selectcolor=BG, activebackground=BG,
                            activeforeground=FG, font=FONT).pack(side="left")
         self.console = tk.Text(right, bg="#0b0e11", fg=FG, insertbackground=FG, font=FONT, wrap="none",
@@ -324,6 +326,7 @@ class Station:
         else:
             self.oled_canvas.pack(side="top", padx=6, pady=(8, 2), before=self.status)
         self.oled.dirty = True                     # redraw it at the new size
+        self._oled_last = None
         # A view that comes first also gets three quarters of the width.
         self.root.columnconfigure(0, weight=3)
         self.root.columnconfigure(1, weight=1 if layout == "view" else 2)
@@ -391,9 +394,14 @@ class Station:
     def _redraw(self):
         if self.oled.dirty:
             self.oled.dirty = False
-            self.oled_img.put(self.oled.rows(), to=(0, 0))
-            self.oled_big = self.oled_img.zoom(self.oled_scale)
-            self.oled_canvas.itemconfigure(self.oled_item, image=self.oled_big)
+            render = getattr(self.view, "oled_render", None)   # BRAINPONG: smooth court
+            rows = getattr(self.view, "oled_rows", None)
+            data = None if render and render(self.oled.fb) else (rows(self.oled.fb) if rows else self.oled.rows())
+            if data is not None and data != getattr(self, "_oled_last", None):  # zoom() is slow: only on a change
+                self._oled_last = data
+                self.oled_img.put(data, to=(0, 0))
+                self.oled_big = self.oled_img.zoom(self.oled_scale)
+                self.oled_canvas.itemconfigure(self.oled_item, image=self.oled_big)
         try:
             self.view.draw()
         except Exception as e:  # noqa: BLE001

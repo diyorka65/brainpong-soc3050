@@ -19,6 +19,9 @@ Checks (CHECK PASS / CHECK FAIL, exit 1 on any FAIL - like ubrain's examples):
   [5] the station: $SYS and $PONG select the brainpong view (not the template's);
       VS BRAIN: every $PONG answered with a $P2; 2 PLAYERS: held UP -> $P2,1;
       VS BOT: silence  (a stub canvas, no window)
+  [6] the 60 fps court: CourtPredictor, fed every 5th step of the real app.c
+      with frames 0-40 ms late, draws the ball within 1.5 px of the board on
+      >= 95 % of steps, and the paddles never jump more than 3 px a step
 Owner: [OS] Ozodbek Sobirov.
 """
 import argparse
@@ -175,6 +178,9 @@ def main():
     print("\n[5] the station view")
     test_view(lib)
 
+    print("\n[6] the 60 fps court")
+    test_court(lib)
+
     print(f"\n{'CHECK PASS' if failures == 0 else 'CHECK FAIL'}  ({failures} failed)")
     return 1 if failures else 0
 
@@ -281,6 +287,62 @@ def test_view(lib):
             v.frame("PONG", [str(x) for x in telemetry(lib)], 80 + i * 0.02)
         lib.app_step(20, ctypes.byref(pad))
     check(telemetry(lib)[12] == 1 and not st.lines, f"VS BOT: the view sent {len(st.lines)} $P2 (want 0)")
+
+
+def test_court(lib):
+    try:
+        from views.l19_brainpong import CourtPredictor
+    except Exception as e:                                  # noqa: BLE001
+        check(False, f"CourtPredictor does not import: {e}")
+        return
+    lib.app_init(33)                                        # menu row 2: VS BOT, both sides play
+    pad = Pad(knob=500, adc_ok=1)
+    for y in (0, -100, 0):
+        pad.y = y
+        lib.app_step(20, ctypes.byref(pad))
+    pad.pressed = 1
+    lib.app_step(20, ctypes.byref(pad))
+    pad.pressed = 0
+    cp = CourtPredictor()
+    rng = random.Random(6)
+    lags = []
+    hist = []                                               # the board's true positions
+    near = total = smooth = moves = 0
+    worst = 0.0
+    prev = None
+    for i in range(15000):                                  # 5 min of game time
+        f = telemetry(lib)
+        hist.append(f)
+        pad.y = 100 if (i // 150) % 2 else -100             # player 1 keeps moving
+        pad.pressed = 1 if f[11] == 3 and i % 50 == 0 else 0   # game over: A = again
+        t = i * 0.02
+        if i % 5 == 0:
+            cp.feed(f, t + rng.uniform(0.0, 0.04))          # frames arrive 0..40 ms late
+        if i > 50:
+            shown = cp.at(t + 0.04)
+            # the board's own state at the board time being drawn (cp.pb)
+            k = min(range(max(0, i - 30), i + 1), key=lambda j: abs(hist[j][0] / 1000.0 - cp.pb))
+            truth = hist[k]
+            lags.append(hist[i][0] / 1000.0 - cp.pb)
+            if truth[11] == 1 and all(h[11] == 1 and h[7] == truth[7] and h[8] == truth[8]
+                                      for h in hist[max(0, k - 3):k + 4]):
+                err = max(abs(shown[0] - truth[1]), abs(shown[1] - truth[2]))
+                worst = max(worst, err)
+                total += 1
+                near += err <= 1.5
+                if prev is not None:
+                    moves += 1
+                    smooth += abs(shown[2] - prev[2]) <= 3.0 and abs(shown[3] - prev[3]) <= 3.0
+            prev = shown if truth[11] == 1 else None
+        lib.app_step(20, ctypes.byref(pad))
+    pct = 100 * near / total if total else 0
+    sm = 100 * smooth / moves if moves else 0
+    lag_lo, lag_hi = min(lags[500:]), max(lags[500:])
+    check(0.05 <= lag_lo and lag_hi <= 0.30,
+          f"the picture stays {lag_lo * 1000:.0f}-{lag_hi * 1000:.0f} ms behind the board (elastic clock, never runs dry)")
+    check(total > 1000 and pct >= 95 and sm >= 99,
+          f"frames arriving 0-40 ms late: ball within 1.5 px of the board on {pct:.1f} % of {total} "
+          f"steps (worst {worst:.1f} px); paddles never jump more than 3 px a step on {sm:.1f} %")
 
 
 def report(thirds, who, agent=None):
